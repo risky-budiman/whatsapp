@@ -2,6 +2,7 @@ import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   WASocket,
   proto,
   WAMessage,
@@ -20,15 +21,62 @@ import QRCode from 'qrcode';
 
 const AUTH_DIR = path.join(process.cwd(), 'wa_auth');
 
-// Default to stable modern WhatsApp Web protocol version, updated asynchronously in background
-let cachedBaileysVersion: [number, number, number] = [2, 3000, 1043857760];
+// Fallback WhatsApp Web protocol version (used only if online lookup fails).
+// WhatsApp rejects outdated versions with "405 Connection Failure" and never sends a QR,
+// so the real version is always resolved from web.whatsapp.com before opening a socket.
+const FALLBACK_WA_VERSION: [number, number, number] = [2, 3000, 1056616254];
+const VERSION_REFRESH_MS = 6 * 60 * 60 * 1000; // re-check every 6 hours
 
-// Fetch newest version in background without delaying socket initialization
-fetchLatestBaileysVersion()
-  .then((res) => {
-    if (res?.version) cachedBaileysVersion = res.version;
-  })
-  .catch(() => {});
+let cachedWaVersion: [number, number, number] = FALLBACK_WA_VERSION;
+let versionFetchedAt = 0;
+let versionPromise: Promise<[number, number, number]> | null = null;
+
+const isNewer = (a: number[], b: number[]) => {
+  for (let i = 0; i < 3; i++) {
+    if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+  }
+  return false;
+};
+
+/**
+ * Resolve the newest WhatsApp Web version (cached). Tries WA Web's sw.js first,
+ * then Baileys' repo, and never returns anything older than the fallback.
+ */
+async function resolveWaVersion(force = false): Promise<[number, number, number]> {
+  if (!force && versionFetchedAt && Date.now() - versionFetchedAt < VERSION_REFRESH_MS) {
+    return cachedWaVersion;
+  }
+  if (versionPromise) return versionPromise;
+
+  versionPromise = (async () => {
+    const withTimeout = <T>(p: Promise<T>, ms: number) =>
+      Promise.race([p, new Promise<null>((r) => setTimeout(() => r(null), ms))]);
+
+    let best: [number, number, number] = cachedWaVersion;
+    try {
+      const web: any = await withTimeout(fetchLatestWaWebVersion({}), 8000);
+      if (web?.isLatest && web.version && isNewer(web.version, best)) best = web.version;
+    } catch (e) {}
+    try {
+      const bl: any = await withTimeout(fetchLatestBaileysVersion(), 8000);
+      if (bl?.isLatest && bl.version && isNewer(bl.version, best)) best = bl.version;
+    } catch (e) {}
+
+    if (isNewer(best, cachedWaVersion)) {
+      logger.info(`🌐 WhatsApp Web version updated: ${cachedWaVersion.join('.')} -> ${best.join('.')}`);
+    }
+    cachedWaVersion = best;
+    versionFetchedAt = Date.now();
+    return cachedWaVersion;
+  })().finally(() => {
+    versionPromise = null;
+  });
+
+  return versionPromise;
+}
+
+// Warm up the version cache in background at startup
+resolveWaVersion().catch(() => {});
 
 export interface SessionInfo {
   id: string;
@@ -147,7 +195,8 @@ export class SessionManager extends EventEmitter {
 
       const { state, saveCreds } = await useMultiFileAuthState(sessionFolder);
 
-      const version = cachedBaileysVersion;
+      const version = await resolveWaVersion();
+      logger.info(`[${name}] Menggunakan WhatsApp Web versi ${version.join('.')}`);
 
       let dailySentCount = sessionDb.daily_sent_count || 0;
       const lastSentAt = sessionDb.last_sent_at ? new Date(sessionDb.last_sent_at) : null;
@@ -232,6 +281,11 @@ export class SessionManager extends EventEmitter {
             } catch (e) {}
             await this.updateSessionDb(sessionId, { status: 'disconnected', phone_number: null });
           } else if (shouldReconnect) {
+            // 405 = WhatsApp rejected our protocol version (no QR will be sent). Refresh it first.
+            if (statusCode === 405) {
+              logger.warn(`[${name}] 405 Connection Failure: versi WhatsApp Web usang, memperbarui versi...`);
+              await resolveWaVersion(true).catch(() => {});
+            }
             // Check if session is enabled in DB before auto-reconnecting
             const dbCheck = getDb();
             const [rowsCheck]: any = await dbCheck.query('SELECT status, is_enabled FROM wa_sessions WHERE id = ?', [sessionId]);
