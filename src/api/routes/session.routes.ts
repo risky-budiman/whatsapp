@@ -2,6 +2,8 @@ import { Router, Request, Response } from 'express';
 import { getSessionManager } from '../../services/SessionManager';
 import * as QRCode from 'qrcode';
 import { logger } from '../../utils/logger';
+import { getDb } from '../../config/database';
+import { requireAdmin } from '../middleware/sessionAuth';
 
 const router = Router();
 
@@ -158,6 +160,10 @@ router.get('/:id/qr', async (req: Request, res: Response) => {
         res.status(404).json({ success: false, message: 'Session not found' });
         return;
       }
+      if (Number(sessionData.is_enabled) === 0) {
+        res.status(409).json({ success: false, message: 'Sesi sedang dinonaktifkan. Aktifkan dulu sebelum menghubungkan.' });
+        return;
+      }
       // Auto connect session into memory
       await sm.connectSession(id, sessionData.name).catch(() => {});
       session = sm.getSession(id);
@@ -224,7 +230,11 @@ router.get('/:id/qr', async (req: Request, res: Response) => {
     sm.on('connected', onConnected);
     sm.on('sync.progress', onSyncProgress);
 
+    // Heartbeat keeps proxies from closing an idle stream
+    const heartbeat = setInterval(() => res.write(': ping\n\n'), 25000);
+
     const cleanup = () => {
+      clearInterval(heartbeat);
       sm.removeListener('qr.updated', onQr);
       sm.removeListener('connected', onConnected);
       sm.removeListener('sync.progress', onSyncProgress);
@@ -249,6 +259,10 @@ router.get('/:id/qr-image', async (req: Request, res: Response) => {
       const sessionData = dbSessions.find(s => s.id === id);
       if (!sessionData) {
         res.status(404).json({ success: false, message: 'Session not found in database', status: 'disconnected' });
+        return;
+      }
+      if (Number(sessionData.is_enabled) === 0) {
+        res.json({ success: true, qr: null, status: 'disabled', lastError: null, waVersion: sm.getWaVersion() });
         return;
       }
       await sm.connectSession(id, sessionData.name).catch(() => {});
@@ -308,7 +322,7 @@ router.get('/:id/status', async (req: Request, res: Response) => {
 
     if (!session) {
       // Check DB
-      const db = (await import('../../config/database')).getDb();
+      const db = getDb();
       const [rows] = await db.query('SELECT * FROM wa_sessions WHERE id = ?', [id]);
       const dbRow = (rows as any[])[0];
       if (dbRow) {
@@ -388,7 +402,7 @@ router.patch('/:id', async (req: Request, res: Response) => {
  *         description: Session deleted
  */
 // POST /api/sessions/bulk-delete — Delete multiple sessions
-router.post('/bulk-delete', async (req: Request, res: Response) => {
+router.post('/bulk-delete', requireAdmin, async(req: Request, res: Response) => {
   try {
     const { ids } = req.body;
     if (!Array.isArray(ids) || ids.length === 0) {
@@ -410,7 +424,7 @@ router.post('/bulk-delete', async (req: Request, res: Response) => {
 });
 
 // DELETE /api/sessions/all — Delete all sessions
-router.delete('/all', async (req: Request, res: Response) => {
+router.delete('/all', requireAdmin, async(req: Request, res: Response) => {
   try {
     const sm = getSessionManager();
     const sessions = await sm.getAllSessionsFromDb();
@@ -429,7 +443,7 @@ router.delete('/all', async (req: Request, res: Response) => {
 });
 
 // DELETE /api/sessions/:id — Delete session
-router.delete('/:id', async (req: Request, res: Response) => {
+router.delete('/:id', requireAdmin, async(req: Request, res: Response) => {
   try {
     const id = req.params.id as string;
     const sm = getSessionManager();
@@ -469,6 +483,11 @@ router.post('/:id/connect', async (req: Request, res: Response) => {
     
     if (!sessionData) {
       res.status(404).json({ success: false, message: 'Session not found in database' });
+      return;
+    }
+
+    if (Number(sessionData.is_enabled) === 0) {
+      res.status(409).json({ success: false, message: 'Sesi sedang dinonaktifkan. Aktifkan dulu sebelum menghubungkan.' });
       return;
     }
 
@@ -549,9 +568,13 @@ router.post('/:id/disconnect', async (req: Request, res: Response) => {
 router.post('/:id/toggle', async (req: Request, res: Response) => {
   try {
     const id = req.params.id as string;
-    const { enabled } = req.body;
+    const raw = req.body?.enabled;
+    if (raw === undefined || raw === null) {
+      return res.status(400).json({ success: false, message: 'Field "enabled" wajib diisi (true/false)' });
+    }
+    const enabled = raw === true || raw === 1 || raw === '1' || String(raw).toLowerCase() === 'true';
     const sm = getSessionManager();
-    
+
     await sm.updateSessionEnabledStatus(id, enabled);
     res.json({ success: true, message: `Session ${enabled ? 'enabled' : 'disabled'}` });
   } catch (err: any) {
@@ -652,17 +675,13 @@ router.post('/sync-all-contacts', async (req: Request, res: Response) => {
  *         description: Data cleared successfully
  */
 // POST /api/sessions/:id/clear-data — Clear chats and contacts for a specific session (Chunked for performance)
-router.post('/:id/clear-data', async (req: Request, res: Response) => {
+router.post('/:id/clear-data', requireAdmin, async(req: Request, res: Response) => {
   try {
     const id = req.params.id as string;
-    const db = (await import('../../config/database')).getDb();
-    
+    const db = getDb();
+
     logger.info(`🧹 Starting chunked cleanup for session: ${id}`);
-    
-    // Ensure index exists (even if it takes time, it will help next chunks)
-    db.query("ALTER TABLE wa_contacts ADD INDEX IF NOT EXISTS idx_session_id (session_id)").catch(() => {});
-    db.query("ALTER TABLE wa_chats ADD INDEX IF NOT EXISTS idx_session_id (session_id)").catch(() => {});
-    
+
     let totalChatsDeleted = 0;
     let totalContactsDeleted = 0;
     
@@ -698,17 +717,22 @@ router.post('/:id/clear-data', async (req: Request, res: Response) => {
 });
 
 // POST /api/sessions/reset-all-data — Nuclear option to clear everything except sessions
-router.post('/reset-all-data', async (_req: Request, res: Response) => {
+router.post('/reset-all-data', requireAdmin, async(_req: Request, res: Response) => {
   try {
-    const db = (await import('../../config/database')).getDb();
     logger.warn('🚨 NUCLEAR RESET INITIATED: Clearing all chats, contacts, and mappings...');
-    
-    await db.query('SET FOREIGN_KEY_CHECKS = 0');
-    await db.query('TRUNCATE TABLE wa_chats');
-    await db.query('TRUNCATE TABLE wa_contacts');
-    await db.query('TRUNCATE TABLE wa_jid_mappings');
-    await db.query('SET FOREIGN_KEY_CHECKS = 1');
-    
+
+    // Session variables (FOREIGN_KEY_CHECKS) are per connection: use a single dedicated one
+    const conn = await getDb().getConnection();
+    try {
+      await conn.query('SET FOREIGN_KEY_CHECKS = 0');
+      await conn.query('TRUNCATE TABLE wa_chats');
+      await conn.query('TRUNCATE TABLE wa_contacts');
+      await conn.query('TRUNCATE TABLE wa_jid_mappings').catch(() => {});
+    } finally {
+      await conn.query('SET FOREIGN_KEY_CHECKS = 1').catch(() => {});
+      conn.release();
+    }
+
     res.json({ success: true, message: 'All data has been wiped. Refresh to start fresh sync.' });
   } catch (err: any) {
     logger.error(`POST /sessions/reset-all-data error: ${err.message}`);

@@ -1,8 +1,8 @@
 import { Router, Request, Response } from 'express';
-import { v4 as uuidv4 } from 'uuid';
 import { getDb } from '../../config/database';
-import { hashPassword, verifyPassword, generateToken } from '../../utils/crypto';
+import { hashPassword, verifyPassword, generateToken, needsRehash } from '../../utils/crypto';
 import { logger } from '../../utils/logger';
+import { getSidFromRequest, getUserBySid, WEB_SESSION_DAYS, validateNewPassword } from '../middleware/sessionAuth';
 
 const router = Router();
 
@@ -29,28 +29,31 @@ router.post('/login', async (req: Request, res: Response) => {
     }
 
     const user = users[0];
-    const isValid = verifyPassword(password, user.password);
-
-    if (!isValid) {
+    if (!verifyPassword(password, user.password)) {
       return res.status(401).json({ success: false, message: 'Invalid credentials' });
     }
 
-    // Create session
+    // Upgrade legacy (weak) password hashes transparently on successful login
+    if (needsRehash(user.password)) {
+      await db.query('UPDATE wa_users SET password = ? WHERE id = ?', [hashPassword(password), user.id]).catch(() => {});
+    }
+
+    // Create session. Expiry is computed by the DB (NOW()) and compared by the DB, so timezones never mismatch.
     const sid = generateToken();
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours
+    await db.query(
+      `INSERT INTO wa_web_sessions (sid, user_id, expires_at) VALUES (?, ?, DATE_ADD(NOW(), INTERVAL ${WEB_SESSION_DAYS} DAY))`,
+      [sid, user.id]
+    );
 
-    // Create session with extremely long expiry to bypass all timezone issues
-    await db.query('INSERT INTO wa_web_sessions (sid, user_id, expires_at) VALUES (?, ?, DATE_ADD(NOW(), INTERVAL 1 YEAR))', [
-      sid,
-      user.id
-    ]);
+    // Housekeeping: drop expired sessions
+    db.query('DELETE FROM wa_web_sessions WHERE expires_at <= NOW()').catch(() => {});
 
-    // Set cookie - TOTAL RELAXATION for debug
     res.cookie('wa_sid', sid, {
       httpOnly: true,
-      secure: false, 
+      sameSite: 'lax',
+      secure: req.secure,
       path: '/',
-      maxAge: 24 * 60 * 60 * 1000 
+      maxAge: WEB_SESSION_DAYS * 24 * 60 * 60 * 1000,
     });
 
     res.json({
@@ -59,12 +62,13 @@ router.post('/login', async (req: Request, res: Response) => {
       user: {
         id: user.id,
         username: user.username,
-        role: user.role
-      }
+        role: user.role,
+        mustChangePassword: Number(user.must_change_password || 0) === 1,
+      },
     });
   } catch (err: any) {
     logger.error(`Login error: ${err.message}`);
-    res.status(500).json({ success: false, message: err.message });
+    res.status(500).json({ success: false, message: 'Login gagal, silakan coba lagi' });
   }
 });
 
@@ -76,43 +80,17 @@ router.post('/login', async (req: Request, res: Response) => {
  *     tags: [Auth]
  */
 router.get('/me', async (req: Request, res: Response) => {
-  const headerToken = req.headers['x-auth-token'] || req.headers['X-Auth-Token'];
-  const queryToken = req.query.token;
-  const sid = (req.cookies?.wa_sid || queryToken || (Array.isArray(headerToken) ? headerToken[0] : headerToken)) as string;
-
-  console.log(`[AUTH DEBUG] /me called. Header: ${headerToken}, Query: ${queryToken}, Final SID: ${sid}`);
-
+  const sid = getSidFromRequest(req);
   if (!sid) {
-    console.log('[AUTH DEBUG] No SID found, returning 401');
     return res.status(401).json({ success: false, message: 'Not authenticated' });
   }
 
   try {
-    const db = getDb();
-    const [sessions]: any = await db.query(`
-      SELECT s.*, u.username, u.role 
-      FROM wa_web_sessions s
-      JOIN wa_users u ON s.user_id = u.id
-      WHERE s.sid = ?
-    `, [sid]);
-
-    console.log(`[AUTH DEBUG] DB Query returned ${sessions.length} sessions for SID: ${sid}`);
-
-    if (sessions.length === 0) {
-      console.log('[AUTH DEBUG] Session not found in DB, returning 401');
+    const user = await getUserBySid(sid);
+    if (!user) {
       return res.status(401).json({ success: false, message: 'Session expired or invalid' });
     }
-
-    console.log(`[AUTH DEBUG] Session valid for user: ${sessions[0].username}`);
-    const session = sessions[0];
-    res.json({
-      success: true,
-      user: {
-        id: session.user_id,
-        username: session.username,
-        role: session.role
-      }
-    });
+    res.json({ success: true, user });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -126,42 +104,33 @@ router.get('/me', async (req: Request, res: Response) => {
  *     tags: [Auth]
  */
 router.post('/logout', async (req: Request, res: Response) => {
-  const sid = req.cookies?.wa_sid;
-  if (sid) {
+  // Revoke every token the client may be holding (cookie and header/query token can differ)
+  const header = req.headers['x-auth-token'];
+  const sids = new Set<string>(
+    [req.cookies?.wa_sid, Array.isArray(header) ? header[0] : header, req.query.token]
+      .filter((v): v is string => typeof v === 'string' && v.length > 0)
+  );
+  if (sids.size > 0) {
     const db = getDb();
-    await db.query('DELETE FROM wa_web_sessions WHERE sid = ?', [sid]).catch(() => {});
+    await db.query('DELETE FROM wa_web_sessions WHERE sid IN (?)', [Array.from(sids)]).catch(() => {});
   }
-  res.clearCookie('wa_sid');
+  res.clearCookie('wa_sid', { path: '/' });
   res.json({ success: true });
-});
-
-/**
- * @swagger
- * /api/auth/debug-session:
- *   get:
- *     summary: Debug session info
- *     tags: [Auth]
- */
-router.get('/debug-session', (req: Request, res: Response) => {
-  res.json({
-    env: process.env.NODE_ENV,
-    cookies: req.cookies,
-    wa_sid_cookie: req.cookies?.wa_sid || 'MISSING'
-  });
 });
 
 /**
  * @swagger
  * /api/auth/profile:
  *   patch:
- *     summary: Update current user profile
+ *     summary: Update own profile (username / password)
  *     tags: [Auth]
  */
 router.patch('/profile', async (req: Request, res: Response) => {
-  const userId = (req as any).userId;
   const { username, password } = req.body;
 
-  if (!userId) {
+  const sid = getSidFromRequest(req);
+  const user = sid ? await getUserBySid(sid).catch(() => null) : null;
+  if (!sid || !user) {
     return res.status(401).json({ success: false, message: 'Not authenticated' });
   }
 
@@ -170,21 +139,35 @@ router.patch('/profile', async (req: Request, res: Response) => {
     const updates: string[] = [];
     const values: any[] = [];
 
+    if (user.mustChangePassword && !password) {
+      return res.status(400).json({ success: false, message: 'Anda wajib mengisi password baru untuk mengganti password bawaan' });
+    }
+
     if (username) {
       updates.push('username = ?');
       values.push(username);
     }
     if (password) {
+      const pwError = validateNewPassword(password);
+      if (pwError) {
+        return res.status(400).json({ success: false, message: pwError });
+      }
       updates.push('password = ?');
       values.push(hashPassword(password));
+      updates.push('must_change_password = 0');
     }
 
     if (updates.length === 0) {
       return res.status(400).json({ success: false, message: 'Nothing to update' });
     }
 
-    values.push(userId);
+    values.push(user.id);
     await db.query(`UPDATE wa_users SET ${updates.join(', ')} WHERE id = ?`, values);
+
+    // Password changed: sign out every other device of this user
+    if (password) {
+      await db.query('DELETE FROM wa_web_sessions WHERE user_id = ? AND sid != ?', [user.id, sid]);
+    }
 
     res.json({ success: true, message: 'Profile updated successfully' });
   } catch (err: any) {

@@ -5,6 +5,33 @@
 let activeView = 'dashboard';
 
 /**
+ * Escape untrusted text (WhatsApp messages, contact names, ...) before putting it in innerHTML.
+ * Anyone can send a WhatsApp message to the gateway, so this text must never be treated as HTML.
+ */
+function esc(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/** Safe JS string literal for inline handlers: onclick="fn(${jsArg(x)})" */
+function jsArg(value) {
+  return esc(JSON.stringify(String(value ?? '')));
+}
+
+/** Current web session token (cookie is preferred; token is the localStorage fallback) */
+function getAuthToken() {
+  try {
+    return (typeof MEMORY_TOKEN !== 'undefined' && MEMORY_TOKEN) || localStorage.getItem('wa_token') || '';
+  } catch (e) {
+    return (typeof MEMORY_TOKEN !== 'undefined' && MEMORY_TOKEN) || '';
+  }
+}
+
+/**
  * Custom Toast Notification System
  * type: 'success', 'error', 'info'
  */
@@ -32,8 +59,8 @@ function showToast(message, type = 'success', title = '') {
       <i class="fa-solid ${iconMap[type]}"></i>
     </div>
     <div class="toast-content">
-      <div class="toast-title">${title || defaultTitles[type]}</div>
-      <div class="toast-message">${message}</div>
+      <div class="toast-title">${esc(title || defaultTitles[type])}</div>
+      <div class="toast-message">${esc(message)}</div>
     </div>
   `;
 
@@ -70,7 +97,11 @@ document.addEventListener('DOMContentLoaded', () => {
 async function checkAuth() {
   try {
     const res = await wa_api.fetch('/auth/me');
-    const data = res; 
+    const data = res;
+    if (data.user && data.user.mustChangePassword) {
+      forcePasswordChange();
+      return;
+    }
     const isAdmin = data.user && data.user.role === 'admin';
     IS_ADMIN = isAdmin; 
     
@@ -121,7 +152,9 @@ async function checkAuth() {
 
 async function logout() {
   try {
-    await fetch('/api/auth/logout', { method: 'POST' });
+    const token = getAuthToken();
+    await fetch('/api/auth/logout', { method: 'POST', headers: token ? { 'X-Auth-Token': token } : {} });
+    try { localStorage.removeItem('wa_token'); } catch (e) {}
     window.location.href = '/login';
   } catch (e) {
     window.location.href = '/login';
@@ -262,9 +295,10 @@ function loadView(viewId) {
 async function fetchApiKey() {
   try {
     const res = await wa_api.settings.get();
-    const apiKey = res.data.apiKey;
+    const apiKey = res.data.apiKey || '';
     const input = document.getElementById('api-key-input');
-    if (input) input.value = apiKey;
+    if (input) input.value = apiKey || 'Hanya admin yang dapat melihat API Key';
+    if (!apiKey) return;
     
     // Update global placeholder in tips
     const placeholder = document.querySelector('.api-key-placeholder');
@@ -414,9 +448,9 @@ async function renderMessageLogs() {
       } else if (l.status === 'read') {
         statusHtml = `<span class="status-badge read" style="background: rgba(52, 183, 241, 0.1); color: #34b7f1; font-weight: 600;"><i class="fa-solid fa-check-double"></i> READ</span>`;
       } else if (l.status === 'failed') {
-        statusHtml = `<span class="status-badge failed" style="background: rgba(239, 68, 68, 0.1); color: #ef4444; font-weight: 600;" title="${l.error || 'Pengiriman gagal'}"><i class="fa-solid fa-triangle-exclamation"></i> FAILED</span>`;
+        statusHtml = `<span class="status-badge failed" style="background: rgba(239, 68, 68, 0.1); color: #ef4444; font-weight: 600;" title="${esc(l.error || 'Pengiriman gagal')}"><i class="fa-solid fa-triangle-exclamation"></i> FAILED</span>`;
       } else {
-        statusHtml = `<span class="status-badge received">${(l.status || '').toUpperCase()}</span>`;
+        statusHtml = `<span class="status-badge received">${esc((l.status || '').toUpperCase())}</span>`;
       }
 
       const phone = l.target_phone ? l.target_phone.split('@')[0] : '';
@@ -427,11 +461,11 @@ async function renderMessageLogs() {
         <tr>
           <td>${logOffset + index + 1}</td>
           <td><input type="checkbox" class="log-checkbox" value="${l.id}" ${isChecked} onchange="toggleLogSelection('${l.id}', this.checked)"></td>
-          <td><strong>${displayTo}</strong></td>
+          <td><strong>${esc(displayTo)}</strong></td>
           <td class="cell-message" style="max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;" onclick="openLogDetailModal('${l.id}')" title="Klik untuk lihat detail pesan">
-            ${l.message_content || '<span class="text-muted">[Kosong]</span>'}
+            ${l.message_content ? esc(l.message_content) : '<span class="text-muted">[Kosong]</span>'}
           </td>
-          <td><span class="badge secondary" style="font-size: 0.7rem; font-weight: 600;">${l.session_name || 'System'}</span></td>
+          <td><span class="badge secondary" style="font-size: 0.7rem; font-weight: 600;">${esc(l.session_name || 'System')}</span></td>
           <td style="font-size: 0.8rem;">${time}</td>
           <td>${statusHtml}</td>
           <td class="actions-cell">
@@ -461,7 +495,7 @@ async function renderMessageLogs() {
 
     updateLogsBulkBar();
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="8" class="empty-state text-danger">Gagal memuat log: ${err.message}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-state text-danger">Gagal memuat log: ${esc(err.message)}</td></tr>`;
   }
 }
 
@@ -495,7 +529,7 @@ function openLogDetailModal(logId) {
   } else if (log.status === 'failed') {
     statusHtml = `<span class="badge" style="background: rgba(239, 68, 68, 0.15); color: #ef4444; font-weight: 700;"><i class="fa-solid fa-triangle-exclamation"></i> FAILED (Gagal)</span>`;
   } else {
-    statusHtml = `<span class="badge">${(log.status || '').toUpperCase()}</span>`;
+    statusHtml = `<span class="badge">${esc((log.status || '').toUpperCase())}</span>`;
   }
 
   document.getElementById('detail-log-status').innerHTML = statusHtml;
@@ -692,9 +726,9 @@ async function renderDashboard() {
         } else if (l.status === 'read') {
           statusHtml = `<span class="status-badge read" style="background: rgba(52, 183, 241, 0.1); color: #34b7f1; font-weight: 600;"><i class="fa-solid fa-check-double"></i> READ</span>`;
         } else if (l.status === 'failed') {
-          statusHtml = `<span class="status-badge failed" style="background: rgba(239, 68, 68, 0.1); color: #ef4444; font-weight: 600;" title="${l.error || 'Gagal'}"><i class="fa-solid fa-triangle-exclamation"></i> FAILED</span>`;
+          statusHtml = `<span class="status-badge failed" style="background: rgba(239, 68, 68, 0.1); color: #ef4444; font-weight: 600;" title="${esc(l.error || 'Gagal')}"><i class="fa-solid fa-triangle-exclamation"></i> FAILED</span>`;
         } else {
-          statusHtml = `<span class="status-badge received">${(l.status || '').toUpperCase()}</span>`;
+          statusHtml = `<span class="status-badge received">${esc((l.status || '').toUpperCase())}</span>`;
         }
 
         const phone = l.target_phone ? l.target_phone.split('@')[0] : '';
@@ -703,11 +737,11 @@ async function renderDashboard() {
         return `
           <tr>
             <td>${idx + 1}</td>
-            <td><strong>${displayTo}</strong></td>
+            <td><strong>${esc(displayTo)}</strong></td>
             <td class="cell-message" style="max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;" onclick="openLogDetailModal('${l.id}')" title="Klik untuk lihat detail pesan">
-              ${l.message_content || '<span class="text-muted">[Kosong]</span>'}
+              ${l.message_content ? esc(l.message_content) : '<span class="text-muted">[Kosong]</span>'}
             </td>
-            <td><span class="badge secondary" style="font-size: 0.7rem; font-weight: 600;">${l.session_name || 'System'}</span></td>
+            <td><span class="badge secondary" style="font-size: 0.7rem; font-weight: 600;">${esc(l.session_name || 'System')}</span></td>
             <td style="font-size: 0.8rem;">${time}</td>
             <td>${statusHtml}</td>
             <td class="actions-cell">
@@ -860,7 +894,7 @@ async function renderSessions() {
           <div class="session-card-header" style="${IS_ADMIN ? 'padding-left: 24px;' : ''}">
             <div class="session-info">
               <div style="display: flex; align-items: center; gap: 10px;">
-                <h3>${s.name}</h3>
+                <h3>${esc(s.name)}</h3>
                 ${IS_ADMIN ? `
                 <label class="switch-small" title="${s.is_enabled ? 'Matikan Sesi' : 'Aktifkan Sesi'}">
                   <input type="checkbox" ${s.is_enabled ? 'checked' : ''} onchange="toggleSession('${s.id}', this.checked)">
@@ -868,7 +902,7 @@ async function renderSessions() {
                 </label>
                 ` : ''}
               </div>
-              <p>${isActive && s.phone_number ? s.phone_number : (isWaiting ? 'Menunggu Scan...' : (s.is_enabled ? 'Terputus' : 'Dinonaktifkan'))}</p>
+              <p>${isActive && s.phone_number ? esc(s.phone_number) :(isWaiting ? 'Menunggu Scan...' : (s.is_enabled ? 'Terputus' : 'Dinonaktifkan'))}</p>
             </div>
             <span class="badge ${s.is_enabled ? s.status : 'disconnected'}">${s.is_enabled ? statusText : 'OFF'}</span>
           </div>
@@ -933,7 +967,7 @@ async function renderSessions() {
   } catch (err) {
     grid.innerHTML = `<div style="grid-column: 1/-1; color: var(--danger); text-align: center; padding: 40px;">
       <i class="fa-solid fa-triangle-exclamation fa-2x"></i>
-      <p style="margin-top: 10px;">Gagal memuat perangkat: ${err.message}</p>
+      <p style="margin-top: 10px;">Gagal memuat perangkat: ${esc(err.message)}</p>
     </div>`;
   }
 }
@@ -1028,7 +1062,7 @@ async function checkQrFallback(id, container, msg) {
     } else if (res && res.status !== 'active' && !res.qr && res.lastError) {
       const e = res.lastError;
       const at = new Date(e.at).toLocaleTimeString();
-      if (msg) msg.innerHTML = `<span style="color:var(--danger-color)"><i class="fa-solid fa-triangle-exclamation"></i> Gagal terhubung (kode ${e.code ?? '-'}, ${at})</span><br><small>${e.hint}</small><br><small class="text-muted">WA Web v${e.waVersion} · ${e.message}</small>`;
+      if (msg) msg.innerHTML = `<span style="color:var(--danger-color)"><i class="fa-solid fa-triangle-exclamation"></i> Gagal terhubung (kode ${e.code ?? '-'}, ${at})</span><br><small>${esc(e.hint)}</small><br><small class="text-muted">WA Web v${esc(e.waVersion)} · ${esc(e.message)}</small>`;
     } else if (res && res.status === 'active') {
       if (container) container.innerHTML = `<div class="qr-placeholder" style="color:var(--primary-color); flex-direction:column;">
         <i class="fa-solid fa-circle-check fa-3x" style="margin-bottom:15px"></i>
@@ -1126,8 +1160,8 @@ async function openQrModal(id) {
     if (container) container.innerHTML = `
       <div class="qr-placeholder" style="color:var(--danger-color); flex-direction: column; gap: 10px;">
         <i class="fa-solid fa-triangle-exclamation fa-2x"></i>
-        <span>${err.message}</span>
-        <button class="btn btn-sm btn-primary" onclick="openQrModal('${id}')" style="margin-top: 10px;">
+        <span>${esc(err.message)}</span>
+        <button class="btn btn-sm btn-primary" onclick="openQrModal(${jsArg(id)})"style="margin-top: 10px;">
           <i class="fa-solid fa-rotate-right"></i> Coba Lagi
         </button>
       </div>
@@ -1311,7 +1345,7 @@ async function renderContacts() {
     document.getElementById('btn-prev-contact').disabled = contactOffset === 0;
     document.getElementById('btn-next-contact').disabled = (contactOffset + contactLimit) >= total;
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="7" class="empty-state text-danger">Gagal memuat: ${err.message}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" class="empty-state text-danger">Gagal memuat: ${esc(err.message)}</td></tr>`;
   }
 }
 
@@ -1332,19 +1366,19 @@ function displayContacts(contacts) {
   tbody.innerHTML = contacts.map((c, index) => {
     const displayName = c.name && c.name !== '' ? c.name : c.phone_number.split('@')[0];
     const tags = Array.isArray(c.tags) ? c.tags : (typeof c.tags === 'string' ? JSON.parse(c.tags || '[]') : []);
-    const tagHtml = tags.map(t => `<span class="badge" style="background: rgba(59, 130, 246, 0.1); color: var(--info); font-size: 0.65rem; margin-right: 4px;">${t}</span>`).join('');
+    const tagHtml = tags.map(t => `<span class="badge" style="background: rgba(59, 130, 246, 0.1); color: var(--info); font-size: 0.65rem; margin-right: 4px;">${esc(t)}</span>`).join('');
     const isChecked = selectedContacts.has(c.id) ? 'checked' : '';
 
     return `
       <tr>
         <td>${contactOffset + index + 1}</td>
-        <td><input type="checkbox" class="contact-checkbox" value="${c.phone_number}" data-id="${c.id}" data-name="${displayName}" ${isChecked} onchange="toggleContactSelection('${c.id}', this.checked)"></td>
-        <td><strong>${displayName}</strong></td>
-        <td>${c.phone_number.split('@')[0]}</td>
+        <td><input type="checkbox" class="contact-checkbox" value="${esc(c.phone_number)}" data-id="${esc(c.id)}" data-name="${esc(displayName)}" ${isChecked} onchange="toggleContactSelection(${jsArg(c.id)}, this.checked)"></td>
+        <td><strong>${esc(displayName)}</strong></td>
+        <td>${esc(c.phone_number.split('@')[0])}</td>
         <td>${tagHtml || '-'}</td>
-        <td><span class="badge" style="font-size:0.7rem">${c.source}</span></td>
+        <td><span class="badge" style="font-size:0.7rem">${esc(c.source)}</span></td>
         <td>
-          <button class="btn btn-sm btn-outline" title="Kirim Pesan" onclick="openDirectMessageModal('${c.phone_number}')"><i class="fa-solid fa-paper-plane"></i></button>
+          <button class="btn btn-sm btn-outline" title="Kirim Pesan" onclick="openDirectMessageModal(${jsArg(c.phone_number)})"><i class="fa-solid fa-paper-plane"></i></button>
           <button class="btn btn-sm btn-outline" title="Edit" onclick="openEditContactModal('${c.id}')"><i class="fa-solid fa-pen"></i></button>
           <button class="btn btn-sm btn-outline" title="Hapus" style="color:var(--danger)" onclick="deleteContact('${c.id}')"><i class="fa-solid fa-trash"></i></button>
         </td>
@@ -1528,7 +1562,7 @@ async function renderGroups() {
     document.getElementById('btn-prev-group').disabled = groupOffset === 0;
     document.getElementById('btn-next-group').disabled = (groupOffset + groupLimit) >= total;
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="8" class="empty-state text-danger">Gagal memuat: ${err.message}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-state text-danger">Gagal memuat: ${esc(err.message)}</td></tr>`;
   }
 }
 
@@ -1553,18 +1587,18 @@ function displayGroups(groups) {
     return `
       <tr>
         <td>${groupOffset + index + 1}</td>
-        <td><input type="checkbox" class="group-checkbox" value="${g.phone_number}" data-id="${g.id}" ${isChecked} onchange="toggleGroupSelection('${g.id}', this.checked)"></td>
-        <td><strong>${displayName}</strong></td>
-        <td>${g.phone_number}</td>
+        <td><input type="checkbox" class="group-checkbox" value="${esc(g.phone_number)}" data-id="${esc(g.id)}" ${isChecked} onchange="toggleGroupSelection(${jsArg(g.id)}, this.checked)"></td>
+        <td><strong>${esc(displayName)}</strong></td>
+        <td>${esc(g.phone_number)}</td>
         <td>
           <span class="badge" style="background: rgba(99, 102, 241, 0.12); color: var(--primary); font-size: 0.72rem; font-weight: 600;">
             <i class="fa-solid fa-users" style="margin-right: 4px;"></i> Grup
           </span>
         </td>
         <td><span class="badge active">Active</span></td>
-        <td><span class="badge" style="font-size:0.7rem">${g.source}</span></td>
+        <td><span class="badge" style="font-size:0.7rem">${esc(g.source)}</span></td>
         <td>
-          <button class="btn btn-sm btn-outline" title="Kirim Pesan ke Grup" onclick="openDirectMessageModal('${g.phone_number}')"><i class="fa-solid fa-paper-plane"></i></button>
+          <button class="btn btn-sm btn-outline" title="Kirim Pesan ke Grup" onclick="openDirectMessageModal(${jsArg(g.phone_number)})"><i class="fa-solid fa-paper-plane"></i></button>
           <button class="btn btn-sm btn-outline" title="Hapus Grup" style="color:var(--danger)" onclick="deleteGroup('${g.id}')"><i class="fa-solid fa-trash"></i></button>
         </td>
       </tr>
@@ -1709,8 +1743,8 @@ async function renderCampaigns() {
           <input type="checkbox" class="campaign-checkbox card-select-checkbox" value="${c.id}" ${isChecked} onchange="toggleCampaignSelection('${c.id}', this.checked)" title="Pilih campaign">
           <div class="campaign-card-header" style="padding-left: 24px;">
             <div class="campaign-card-title">
-              <h3>${c.name}</h3>
-              <span class="badge ${c.status}">${c.status}</span>
+              <h3>${esc(c.name)}</h3>
+              <span class="badge ${esc(c.status)}">${esc(c.status)}</span>
             </div>
           </div>
 
@@ -1768,7 +1802,7 @@ async function renderCampaigns() {
     grid.innerHTML = `<div style="grid-column: 1/-1;">
       <div class="empty-state text-danger">
         <i class="fa-solid fa-triangle-exclamation" style="background: none; -webkit-text-fill-color: var(--danger); opacity: 0.5;"></i>
-        <p>Gagal memuat campaign: ${err.message}</p>
+        <p>Gagal memuat campaign: ${esc(err.message)}</p>
       </div>
     </div>`;
   }
@@ -1918,7 +1952,7 @@ function renderLiveChat() {
     
     let html = '';
     res.data.forEach(c => {
-      const isSelected = activeChatPhone === c.phone_number ? 'active' : '';
+      const isSelected = activeChatPhone === c.raw_jid ? 'active' : '';
       const icon = c.is_from_me ? '<i class="fa-solid fa-check-double" style="color: var(--primary)"></i>' : '';
       
       // Clean up display name to avoid duplicates like "6098.. (6098..)"
@@ -1926,9 +1960,9 @@ function renderLiveChat() {
       const displayName = (c.contact_name && c.contact_name !== cleanPhone) ? c.contact_name : cleanPhone;
       
       html += `
-        <div class="chat-sidebar-item ${isSelected}" onclick="openChatHistory('${c.raw_jid}', '${c.contact_name || ''}', '${c.display_phone}')">
-          <div class="phone">${displayName}</div>
-          <div class="preview">${icon} ${c.message_text}</div>
+        <div class="chat-sidebar-item ${isSelected}" data-jid="${esc(c.raw_jid)}" onclick="openChatHistory(${jsArg(c.raw_jid)}, ${jsArg(c.contact_name || '')}, ${jsArg(c.display_phone || '')})">
+          <div class="phone">${esc(displayName)}</div>
+          <div class="preview">${icon} ${esc(c.message_text)}</div>
         </div>
       `;
     });
@@ -1951,13 +1985,13 @@ function openChatHistory(phone, nameStr, displayPhone) {
   const items = document.querySelectorAll('.chat-sidebar-item');
   items.forEach(item => {
     item.classList.remove('active');
-    if (item.getAttribute('onclick').includes(phone)) {
+    if (item.dataset.jid === phone) {
       item.classList.add('active');
     }
   });
 
   // Mark as read in backend
-  wa_api.fetch(`/chats/${phone}/read`, { method: 'POST' }).catch(() => {});
+  wa_api.fetch(`/chats/${encodeURIComponent(phone)}/read`, { method: 'POST' }).catch(() => {});
   
   const history = document.getElementById('chat-history');
   history.innerHTML = '<div style="padding: 20px; text-align: center; color: var(--text-muted)">Memuat riwayat...</div>';
@@ -1974,11 +2008,11 @@ function openChatHistory(phone, nameStr, displayPhone) {
       const type = msg.is_from_me ? 'outgoing' : 'incoming';
       const time = new Date(msg.created_at).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
       html += `
-        <div class="chat-bubble ${type}" title="Double click untuk hapus" oncontextmenu="deleteMessage('${msg.id}'); return false;">
-          ${msg.message_text}
+        <div class="chat-bubble ${type}" title="Klik kanan untuk hapus" oncontextmenu="deleteMessage(${jsArg(msg.id)}); return false;">
+          ${esc(msg.message_text)}
           <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 5px;">
             <span class="chat-time">${time}</span>
-            <i class="fa-solid fa-trash-can" style="font-size: 0.7rem; opacity: 0; cursor: pointer;" onclick="deleteMessage('${msg.id}')"></i>
+            <i class="fa-solid fa-trash-can" style="font-size: 0.7rem; opacity: 0; cursor: pointer;" onclick="deleteMessage(${jsArg(msg.id)})"></i>
           </div>
         </div>
       `;
@@ -2037,7 +2071,8 @@ async function sendChatReply(e) {
 
 function initChatStream() {
   if (chatEventSource) chatEventSource.close();
-  chatEventSource = new EventSource(`/api/chats/stream/events?api_key=${CURRENT_API_KEY}`);
+  const streamToken = getAuthToken();
+  chatEventSource = new EventSource(`/api/chats/stream/events${streamToken ? `?token=${encodeURIComponent(streamToken)}` : ''}`);
   
   chatEventSource.onmessage = (e) => {
     const data = JSON.parse(e.data);
@@ -2065,26 +2100,37 @@ function initChatStream() {
       return;
     }
 
-    // Handle QR Updates
+    // Handle QR Updates: only for the session whose QR modal is open
+    // (with several sessions pairing at once, another session's QR must never replace it)
     if (data.type === 'qr') {
+      if (!currentQrSessionId || data.session_id !== currentQrSessionId) return;
+      if (typeof data.qr !== 'string' || !data.qr.startsWith('data:image/')) return;
+      if (data.qr === lastRenderedQr) return;
+      lastRenderedQr = data.qr;
       const qrContainer = document.getElementById('qr-image-container');
       const qrStatus = document.getElementById('qr-status');
       if (qrContainer) {
-        qrContainer.innerHTML = `<img src="${data.qr}" alt="QR Code" style="width: 256px; height: 256px; border: 10px solid white; border-radius: 10px; margin: 20px auto;">`;
-        if (qrStatus) qrStatus.innerText = 'Silakan scan melalui WhatsApp Anda';
+        qrContainer.innerHTML = `<img src="${esc(data.qr)}" alt="QR Code" style="max-width:100%; height:auto; border-radius:10px; border:1px solid #ddd;">`;
+        if (qrStatus) qrStatus.innerText = 'Silakan scan QR Code dengan WhatsApp Anda';
       }
       return;
     }
 
-    // Handle Status Updates (Active)
-    if (data.type === 'status' && data.status === 'active') {
-      showToast(`Perangkat Berhasil Terhubung!`, 'success');
-      renderSessions();
-      // Tutup modal QR secara otomatis jika sedang terbuka
-      const modal = document.getElementById('modal-qr');
-      if (modal) modal.style.display = 'none';
+    // Handle session status changes
+    if (data.type === 'status') {
+      if (activeView === 'sessions') renderSessions();
+      if (data.status === 'active') {
+        showToast(`Perangkat Berhasil Terhubung!`, 'success');
+        // Close the QR modal only when it belongs to the session that just connected
+        if (currentQrSessionId && data.session_id === currentQrSessionId) {
+          cleanupQrModal();
+          closeModal('modal-qr');
+        }
+      }
       return;
     }
+
+    if (data.type !== 'message') return;
 
     // Notification badge for messages
     const isDashboard = activeView === 'dashboard';
@@ -2106,16 +2152,18 @@ function initChatStream() {
     }
 
     // Append bubble if viewing this chat
-    if (activeChatPhone === data.phone_number) {
+    // Compare canonical JIDs (older rows may be stored as @s.whatsapp.net)
+    const sameChat = (a, b) => String(a || '').replace('@s.whatsapp.net', '@c.us') === String(b || '').replace('@s.whatsapp.net', '@c.us');
+    if (activeChatPhone && sameChat(activeChatPhone, data.phone_number)) {
       const history = document.getElementById('chat-history');
       const type = data.is_from_me ? 'outgoing' : 'incoming';
       const time = new Date(data.created_at).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
-      history.innerHTML += `
+      history.insertAdjacentHTML('beforeend', `
         <div class="chat-bubble ${type}">
-          ${data.message_text}
+          ${esc(data.message_text)}
           <span class="chat-time">${time}</span>
         </div>
-      `;
+      `);
       history.scrollTop = history.scrollHeight;
     }
   };
@@ -2133,7 +2181,7 @@ async function openDirectMessageModal(prefillPhone = '') {
     }
 
     select.innerHTML = '<option value="auto">Otomatis (Rotasi Perangkat)</option>' + activeSessions.map(s => `
-      <option value="${s.id}">${s.name} (${s.phone_number || 'Tanpa Nomor'})</option>
+      <option value="${esc(s.id)}">${esc(s.name)} (${esc(s.phone_number || 'Tanpa Nomor')})</option>
     `).join('');
     
     // Prefill phone if provided
@@ -2293,12 +2341,12 @@ async function renderUsers() {
         <tr>
           <td>${index + 1}</td>
           <td><input type="checkbox" class="user-checkbox" value="${user.id}" ${isChecked} onchange="toggleUserSelection('${user.id}', this.checked)"></td>
-          <td><strong>${user.username}</strong></td>
-          <td><span class="status-badge ${user.role === 'admin' ? 'sent' : 'received'}">${user.role.toUpperCase()}</span></td>
+          <td><strong>${esc(user.username)}</strong></td>
+          <td><span class="status-badge ${user.role === 'admin' ? 'sent' : 'received'}">${esc(user.role.toUpperCase())}</span></td>
           <td>${new Date(user.created_at).toLocaleString()}</td>
           <td>
             <div style="display: flex; gap: 8px;">
-              <button class="btn btn-sm btn-primary" onclick="openEditUserModal('${user.id}', '${user.username}', '${user.role}')">
+              <button class="btn btn-sm btn-primary" onclick="openEditUserModal(${jsArg(user.id)}, ${jsArg(user.username)}, ${jsArg(user.role)})">
                 <i class="fa-solid fa-pen-to-square"></i>
               </button>
               <button class="btn btn-sm btn-danger" onclick="deleteUser('${user.id}')">
@@ -2312,7 +2360,7 @@ async function renderUsers() {
 
     updateUsersBulkBar();
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="6" class="text-center text-danger">Gagal memuat: ${err.message}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="text-center text-danger">Gagal memuat: ${esc(err.message)}</td></tr>`;
   }
 }
 
@@ -2387,9 +2435,37 @@ async function updateUser(e) {
   }
 }
 
+let PASSWORD_CHANGE_REQUIRED = false;
+
+/**
+ * The account still uses the default password: the server blocks every API call until it is
+ * changed, so lock the dashboard on the profile page.
+ */
+function forcePasswordChange() {
+  const first = !PASSWORD_CHANGE_REQUIRED;
+  PASSWORD_CHANGE_REQUIRED = true;
+
+  document.querySelectorAll('.nav-link').forEach((l) => {
+    const isProfile = l.getAttribute('data-view') === 'profile';
+    l.style.display = isProfile ? 'block' : 'none';
+    l.classList.toggle('active', isProfile);
+  });
+  const pw = document.getElementById('my-password');
+  if (pw) {
+    pw.required = true;
+    pw.minLength = 8;
+    pw.placeholder = 'Password baru (minimal 8 karakter)';
+  }
+  if (activeView !== 'profile') loadView('profile');
+  if (first) {
+    showToast('Demi keamanan, ganti password bawaan sebelum menggunakan dashboard.', 'error', 'Wajib Ganti Password');
+  }
+}
+
 async function renderMyProfile() {
   try {
-    const res = await fetch('/api/auth/me').then(r => r.json());
+    const token = getAuthToken();
+    const res = await fetch('/api/auth/me', { headers: token ? { 'X-Auth-Token': token } : {} }).then(r => r.json());
     if (res.success) {
       document.getElementById('my-username').value = res.user.username;
     }
@@ -2407,15 +2483,20 @@ async function updateMyProfile(e) {
   if (password) data.password = password;
 
   try {
+    const token = getAuthToken();
     const res = await fetch('/api/auth/profile', {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...(token ? { 'X-Auth-Token': token } : {}) },
       body: JSON.stringify(data)
     }).then(r => r.json());
 
     if (res.success) {
       showToast("Profil berhasil diperbarui!", "success");
       document.getElementById('my-password').value = '';
+      if (PASSWORD_CHANGE_REQUIRED && password) {
+        PASSWORD_CHANGE_REQUIRED = false;
+        setTimeout(() => window.location.reload(), 800);
+      }
     } else {
       showToast("Gagal update profil: " + res.message, "error");
     }

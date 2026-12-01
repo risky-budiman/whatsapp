@@ -1,6 +1,6 @@
 import { getDb } from '../config/database';
 import { logger } from '../utils/logger';
-import { normalizePhone, toWhatsAppJid } from '../utils/phone';
+import { normalizeChatJid, jidVariants } from '../utils/phone';
 import { v4 as uuidv4 } from 'uuid';
 
 export class ContactSync {
@@ -9,7 +9,7 @@ export class ContactSync {
    * Keywords: STOP, BERHENTI, UNSUBSCRIBE
    */
   async handleIncomingMessage(phone: string, text: string): Promise<void> {
-    const jid = toWhatsAppJid(phone);
+    const jid = normalizeChatJid(phone);
     const upperText = text.trim().toUpperCase();
 
     const optOutKeywords = ['STOP', 'BERHENTI', 'UNSUBSCRIBE', 'BATAL'];
@@ -19,8 +19,8 @@ export class ContactSync {
       
       // Update contact as opted out
       await db.query(
-        'UPDATE wa_contacts SET is_opted_out = 1, opted_out_at = NOW() WHERE phone_number = ?',
-        [jid]
+        'UPDATE wa_contacts SET is_opted_out = 1, opted_out_at = NOW() WHERE phone_number IN (?)',
+        [jidVariants(jid)]
       );
       
       logger.warn(`🚫 Contact ${jid} OPTED OUT via keyword`);

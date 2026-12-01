@@ -418,7 +418,13 @@ X-API-Key: kunci-api-anda
 ?api_key=kunci-api-anda
 ```
 
-> **Pengecualian:** Request GET dari Dashboard Web (`/`) tidak memerlukan API Key untuk kemudahan akses.
+> Dashboard Web memakai token login (bukan API Key). API Key memiliki hak akses admin penuh — jangan dibagikan.
+
+### Keamanan Akun Dashboard
+
+- Saat database masih kosong, dibuat akun `admin` / `admin123`. **Password ini wajib diganti saat login pertama**; semua fitur dashboard & API (via login) terkunci sampai diganti (minimal 8 karakter).
+- Sesi login berlaku 7 hari. Ganti password atau hapus user langsung memutus sesi login terkait.
+- Role `staff` tidak dapat melihat API Key, mengubah settings, atau menjalankan aksi hapus massal.
 
 ### Contoh: Kirim Pesan (POST)
 

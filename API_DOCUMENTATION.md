@@ -16,9 +16,18 @@
 
 ### Autentikasi
 
-Setiap request API memerlukan API Key yang valid, kecuali:
-- Request `GET` dari Dashboard Web (`/`) — bypass otomatis untuk kenyamanan akses UI.
-- Health check (`/health`) — selalu terbuka.
+Setiap request ke `/api/*` memerlukan salah satu dari:
+- **API Key** (untuk integrasi) — header `X-API-Key` atau query `?api_key=`. API Key memiliki **hak akses admin penuh**, simpan dengan aman.
+- **Token login dashboard** — cookie `wa_sid` / header `X-Auth-Token` (didapat dari `POST /api/auth/login`, berlaku 7 hari). Untuk stream SSE boleh lewat query `?token=`.
+
+Tidak ada lagi bypass untuk request dari dashboard; endpoint QR (`/qr`, `/qr-image`) juga wajib terautentikasi.
+Pengecualian: `/api/auth/*` (login, me, logout, profile) dan health check (`/health`).
+
+**Hak akses per role:**
+- `admin` (atau API Key): semua endpoint.
+- `staff`: tidak dapat melihat/regenerate API Key, mengubah settings, menghapus sesi, `clear-data`, `reset-all-data`, maupun endpoint "hapus semua" (`DELETE .../all`). Respon: `403`.
+
+**Password bawaan:** akun yang masih memakai password `admin123` mendapat `403` dengan `"code": "PASSWORD_CHANGE_REQUIRED"` di semua endpoint sampai password diganti lewat `PATCH /api/auth/profile` (minimal 8 karakter).
 
 ```bash
 # Via Header (Direkomendasikan)
@@ -316,9 +325,9 @@ Stream untuk membangun UI reaktif. Event types yang dikirim:
 
 | Event Type | Deskripsi |
 |------------|-----------|
-| `message` | Pesan baru masuk atau terkirim |
-| `qr` | Update QR Code sesi |
-| `status` | Perubahan status koneksi sesi |
+| `message` | Pesan baru masuk atau terkirim (dikirim tepat satu kali per pesan) |
+| `qr` | Update QR Code sesi (sertakan `session_id`; filter di sisi klien) |
+| `status` | Perubahan status koneksi sesi (`active`, `disconnected`, `deleted`) beserta `session_id` |
 | `sync_progress` | Progress sinkronisasi kontak |
 | `message_ack` | Update status pengiriman (sent/delivered/read) |
 

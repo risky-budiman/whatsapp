@@ -2,9 +2,17 @@ import { Router, Request, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { getDb } from '../../config/database';
 import { hashPassword } from '../../utils/crypto';
+import { validateNewPassword } from '../middleware/sessionAuth';
 import { logger } from '../../utils/logger';
 
 const router = Router();
+
+/** Remove web sessions that belong to users which no longer exist. */
+async function purgeOrphanSessions() {
+  await getDb()
+    .query('DELETE s FROM wa_web_sessions s LEFT JOIN wa_users u ON u.id = s.user_id WHERE u.id IS NULL')
+    .catch(() => {});
+}
 
 /**
  * Middleware to check if user is admin
@@ -59,6 +67,13 @@ router.post('/', isAdmin, async (req: Request, res: Response) => {
   if (!username || !password) {
     return res.status(400).json({ success: false, message: 'Username and password required' });
   }
+  const newPwError = validateNewPassword(password);
+  if (newPwError) {
+    return res.status(400).json({ success: false, message: newPwError });
+  }
+  if (role && role !== 'admin' && role !== 'staff') {
+    return res.status(400).json({ success: false, message: 'Role harus admin atau staff' });
+  }
 
   try {
     const db = getDb();
@@ -102,10 +117,17 @@ router.patch('/:id', isAdmin, async (req: Request, res: Response) => {
       values.push(username);
     }
     if (password) {
+      const pwError = validateNewPassword(password);
+      if (pwError) {
+        return res.status(400).json({ success: false, message: pwError });
+      }
       updates.push('password = ?');
       values.push(hashPassword(password));
     }
     if (role) {
+      if (role !== 'admin' && role !== 'staff') {
+        return res.status(400).json({ success: false, message: 'Role harus admin atau staff' });
+      }
       updates.push('role = ?');
       values.push(role);
     }
@@ -116,6 +138,11 @@ router.patch('/:id', isAdmin, async (req: Request, res: Response) => {
 
     values.push(id);
     await db.query(`UPDATE wa_users SET ${updates.join(', ')} WHERE id = ?`, values);
+
+    // Password or role changed: force that user to log in again
+    if (password || role) {
+      await db.query('DELETE FROM wa_web_sessions WHERE user_id = ?', [id]);
+    }
 
     res.json({ success: true, message: 'User updated successfully' });
   } catch (err: any) {
@@ -152,6 +179,7 @@ router.post('/bulk-delete', isAdmin, async (req: Request, res: Response) => {
     const db = getDb();
     const placeholders = targetIds.map(() => '?').join(',');
     await db.query(`DELETE FROM wa_users WHERE id IN (${placeholders})`, targetIds);
+    await purgeOrphanSessions();
     res.json({ success: true, message: `${targetIds.length} user berhasil dihapus` });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
@@ -164,6 +192,7 @@ router.delete('/all', isAdmin, async (req: Request, res: Response) => {
   try {
     const db = getDb();
     await db.query("DELETE FROM wa_users WHERE id != ? AND username != 'admin'", [currentUserId]);
+    await purgeOrphanSessions();
     res.json({ success: true, message: 'Semua user (kecuali admin/akun sendiri) berhasil dihapus' });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
@@ -181,6 +210,7 @@ router.delete('/:id', isAdmin, async (req: Request, res: Response) => {
   try {
     const db = getDb();
     await db.query('DELETE FROM wa_users WHERE id = ?', [id]);
+    await purgeOrphanSessions();
     res.json({ success: true, message: 'User deleted successfully' });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });

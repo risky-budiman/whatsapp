@@ -49,3 +49,52 @@ export function toWhatsAppJid(phone: string): string {
   return `${normalized}@c.us`;
 }
 
+
+/**
+ * Canonical JID used for storage (wa_chats / wa_contacts):
+ *  - personal numbers  -> 628xxx@c.us   (Baileys' @s.whatsapp.net is converted)
+ *  - groups            -> xxx@g.us
+ *  - LID identities    -> xxx@lid       (kept as-is: a LID is NOT a phone number)
+ * Device suffixes (628xxx:12@s.whatsapp.net) are stripped.
+ */
+export function normalizeChatJid(jid: string, isGroup = false): string {
+  if (!jid) return '';
+  const trimmed = String(jid).trim();
+  if (!trimmed) return '';
+
+  if (!trimmed.includes('@')) {
+    if (isGroup || trimmed.includes('-')) return `${trimmed}@g.us`;
+    const digits = normalizePhone(trimmed);
+    return digits ? `${digits}@c.us` : '';
+  }
+
+  const [userPart, server] = trimmed.split('@');
+  const user = userPart.split(':')[0];
+  if (!user) return '';
+
+  switch (server) {
+    case 's.whatsapp.net':
+    case 'c.us':
+      return `${user}@c.us`;
+    default:
+      return `${user}@${server}`;
+  }
+}
+
+/**
+ * All stored spellings a chat partner may have been saved under (legacy rows used raw
+ * numbers or @s.whatsapp.net). Used to query history regardless of the stored format.
+ */
+export function jidVariants(input: string): string[] {
+  const canonical = normalizeChatJid(input);
+  const raw = String(input || '').trim();
+  const set = new Set<string>([raw, canonical]);
+  if (canonical.endsWith('@c.us')) {
+    const user = canonical.split('@')[0];
+    set.add(user);
+    set.add(`${user}@s.whatsapp.net`);
+    if (user.startsWith('62')) set.add(`0${user.substring(2)}`);
+  }
+  set.delete('');
+  return Array.from(set);
+}

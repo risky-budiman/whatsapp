@@ -24,8 +24,11 @@ class SettingsService {
       if (keyRows.length > 0) {
         this.apiKey = keyRows[0].value;
       } else {
-        // Migration: use key from env if first time, else random
-        this.apiKey = env.API_KEY || crypto.randomBytes(24).toString('hex');
+        // Migration: use key from env if first time (unless it is a placeholder), else random
+        const placeholders = ['', 'change-me', 'your-secret-api-key-change-this'];
+        this.apiKey = !placeholders.includes(env.API_KEY)
+          ? env.API_KEY
+          : crypto.randomBytes(24).toString('hex');
         await db.query("INSERT INTO wa_settings (`key`, value) VALUES ('api_key', ?)", [this.apiKey]);
         logger.info(`🔑 API Key initialized in Database.`);
       }
@@ -40,7 +43,10 @@ class SettingsService {
     this.liveChatEnabled = status;
     try {
       const db = getDb();
-      await db.query("UPDATE wa_settings SET value = ? WHERE `key` = 'live_chat_enabled'", [status ? 'true' : 'false']);
+      await db.query(
+        "INSERT INTO wa_settings (`key`, value) VALUES ('live_chat_enabled', ?) ON DUPLICATE KEY UPDATE value = VALUES(value)",
+        [status ? 'true' : 'false']
+      );
       logger.info(`🎚️ Live Chat status updated to: ${status ? 'ON' : 'OFF'}`);
     } catch (err) {
       logger.error(`❌ Gagal menyimpan status Live Chat ke DB: ${err}`);
@@ -51,7 +57,10 @@ class SettingsService {
     const newKey = crypto.randomBytes(24).toString('hex');
     try {
       const db = getDb();
-      await db.query("UPDATE wa_settings SET value = ? WHERE `key` = 'api_key'", [newKey]);
+      await db.query(
+        "INSERT INTO wa_settings (`key`, value) VALUES ('api_key', ?) ON DUPLICATE KEY UPDATE value = VALUES(value)",
+        [newKey]
+      );
       this.apiKey = newKey;
       logger.info(`🔑 API Key has been regenerated.`);
       return newKey;

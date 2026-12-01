@@ -1,6 +1,8 @@
 import { Router, Request, Response } from 'express';
 import { settingsService } from '../../services/SettingsService';
 import { getDb } from '../../config/database';
+import { getSessionManager } from '../../services/SessionManager';
+import { requireAdmin } from '../middleware/sessionAuth';
 
 const router = Router();
 
@@ -9,9 +11,7 @@ router.get('/stats', async (req: Request, res: Response) => {
   try {
     const db = getDb();
     
-    const sessionManager = (require('../../services/SessionManager').SessionManager).getInstance();
-    const activeSessionsCount = Array.from((sessionManager as any).sessions.values())
-      .filter((s: any) => s.info.status === 'active').length;
+    const activeSessionsCount = getSessionManager().getAllSessions().filter((s) => s.status === 'active').length;
 
     const [contacts]: any = await db.query("SELECT COUNT(*) as count FROM wa_contacts");
     const [messages]: any = await db.query("SELECT COUNT(*) as count FROM wa_message_logs WHERE DATE(created_at) = CURDATE()");
@@ -33,17 +33,19 @@ router.get('/stats', async (req: Request, res: Response) => {
 
 // GET /api/settings
 router.get('/', (req: Request, res: Response) => {
+  const isAdmin = (req as any).isApiKeyAuth || (req as any).userRole === 'admin';
   res.json({
     success: true,
     data: {
       liveChatEnabled: settingsService.isLiveChatEnabled(),
-      apiKey: settingsService.getApiKey()
+      // The API key grants full access, so only admins may read it
+      apiKey: isAdmin ? settingsService.getApiKey() : null
     }
   });
 });
 
 // POST /api/settings/regenerate-api-key
-router.post('/regenerate-api-key', async (req: Request, res: Response) => {
+router.post('/regenerate-api-key', requireAdmin, async (req: Request, res: Response) => {
   try {
     const newKey = await settingsService.regenerateApiKey();
     res.json({ success: true, message: 'API Key regenerated', data: { apiKey: newKey } });
@@ -53,10 +55,10 @@ router.post('/regenerate-api-key', async (req: Request, res: Response) => {
 });
 
 // POST /api/settings
-router.post('/', (req: Request, res: Response) => {
+router.post('/', requireAdmin, async (req: Request, res: Response) => {
   const { liveChatEnabled } = req.body;
   if (typeof liveChatEnabled === 'boolean') {
-    settingsService.setLiveChatStatus(liveChatEnabled);
+    await settingsService.setLiveChatStatus(liveChatEnabled);
   }
   res.json({ success: true, message: 'Settings updated' });
 });

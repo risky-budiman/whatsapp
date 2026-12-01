@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { getBroadcastEngine } from '../../services/BroadcastEngine';
 import { getDb } from '../../config/database';
 import { logger } from '../../utils/logger';
+import { requireAdmin } from '../middleware/sessionAuth';
 
 const router = Router();
 
@@ -81,7 +82,7 @@ router.get('/send-tag', async (req: Request, res: Response) => {
     // 1. Get recipients by tag
     // Handle JSON search for tags column
     const [contacts]: any = await db.query(
-      "SELECT phone_number as phone, name FROM wa_contacts WHERE JSON_CONTAINS(tags, ?)",
+      "SELECT phone_number as phone, name FROM wa_contacts WHERE JSON_CONTAINS(tags, ?) AND COALESCE(is_opted_out, 0) = 0",
       [JSON.stringify(tag)]
     );
 
@@ -374,7 +375,7 @@ router.post('/bulk-delete', async (req: Request, res: Response) => {
 });
 
 // DELETE /api/campaigns/all — Delete all campaigns
-router.delete('/all', async (req: Request, res: Response) => {
+router.delete('/all', requireAdmin, async(req: Request, res: Response) => {
   try {
     const db = getDb();
     await db.query('DELETE FROM wa_campaign_messages');

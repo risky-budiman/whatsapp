@@ -4,6 +4,7 @@ import { getContactSync } from '../../services/ContactSync';
 import { normalizePhone, toWhatsAppJid } from '../../utils/phone';
 import { v4 as uuidv4 } from 'uuid';
 import { logger } from '../../utils/logger';
+import { requireAdmin } from '../middleware/sessionAuth';
 
 const router = Router();
 
@@ -276,7 +277,7 @@ router.post('/bulk-delete', async (req: Request, res: Response) => {
 });
 
 // DELETE /api/contacts/all — Delete all contacts (optionally filter by type)
-router.delete('/all', async (req: Request, res: Response) => {
+router.delete('/all', requireAdmin, async(req: Request, res: Response) => {
   try {
     const type = req.query.type as string; // 'personal', 'group', or 'all'
     const db = getDb();

@@ -119,12 +119,15 @@
         const data = await res.json();
 
         if (data.success) {
+          let stored = false;
           try {
             localStorage.setItem('wa_token', data.token);
+            stored = localStorage.getItem('wa_token') === data.token;
           } catch(e) {
             console.warn('LocalStorage is disabled, relying on URL token and cookies');
           }
-          window.location.href = '/?token=' + data.token + '&v=' + Date.now();
+          // Only put the token in the URL when it could not be stored (keeps it out of history/logs)
+          window.location.href = stored ? '/?v=' + Date.now() : '/?token=' + encodeURIComponent(data.token) + '&v=' + Date.now();
         } else {
           errorBox.innerText = data.message || 'Login gagal';
           errorBox.style.display = 'block';

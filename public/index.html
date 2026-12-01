@@ -908,7 +908,8 @@
   <!-- SCRIPTS -->
   <script>
     const API_BASE = '/api';
-    let CURRENT_API_KEY = 'dev-wa-gateway-key-2026';
+    // Only used to DISPLAY the key in Settings (admins). Dashboard requests authenticate with the login token.
+    let CURRENT_API_KEY = '';
 
     // In-memory token fallback if localStorage fails
     let MEMORY_TOKEN = null;
@@ -939,15 +940,14 @@
             method,
             headers: {
               'Content-Type': 'application/json',
-              'X-API-Key': CURRENT_API_KEY,
               ...(token ? { 'X-Auth-Token': token } : {}),
               ...(options.headers || {})
             }
           };
 
-          // Append token to URL as fallback for header-stripping proxies
-          const separator = endpoint.includes('?') ? '&' : '?';
-          const url = `${API_BASE}${endpoint}${token ? separator + 'token=' + token : ''}`;
+          // Token travels in the X-Auth-Token header (+ httpOnly cookie), never in the URL,
+          // so it does not end up in server/proxy logs or browser history.
+          const url = `${API_BASE}${endpoint}`;
 
           // Only include body for non-GET requests
           if (method !== 'GET' && options.body) {
@@ -956,20 +956,20 @@
           const response = await fetch(url, fetchOptions);
 
           if (response.status === 401 && !endpoint.includes('/auth/login')) {
-            console.warn("⚠️ Unauthorized! Waiting for token sync before redirect...");
-            // Wait 800ms then redirect, to avoid race conditions with localStorage
-            setTimeout(() => {
-              const hasToken = (typeof MEMORY_TOKEN !== 'undefined' && MEMORY_TOKEN) || localStorage.getItem('wa_token');
-              if (!hasToken) {
-                window.location.href = '/login';
-              } else {
-                console.log("✅ Token found during delay, avoiding redirect.");
-              }
-            }, 800);
-            return;
+            // Session expired / revoked: drop the stale token and go back to the login page
+            console.warn("⚠️ Sesi login berakhir, mengarahkan ke halaman login...");
+            MEMORY_TOKEN = null;
+            try { localStorage.removeItem('wa_token'); } catch (e) { }
+            window.location.href = '/login';
+            throw new Error('Sesi login berakhir, silakan login kembali');
           }
 
           const data = await response.json().catch(() => ({ success: false, message: `Server error (${response.status})` }));
+
+          if (response.status === 403 && data && data.code === 'PASSWORD_CHANGE_REQUIRED') {
+            if (typeof forcePasswordChange === 'function') forcePasswordChange();
+            throw new Error(data.message);
+          }
 
           if (!response.ok || (data.success === false)) {
             throw new Error(data.message || `API Error (${response.status})`);

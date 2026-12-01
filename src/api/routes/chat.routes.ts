@@ -3,7 +3,8 @@ import { getDb } from '../../config/database';
 import { getSessionManager } from '../../services/SessionManager';
 import { logger } from '../../utils/logger';
 import { v4 as uuidv4 } from 'uuid';
-import { toWhatsAppJid } from '../../utils/phone';
+import { toWhatsAppJid, normalizeChatJid, jidVariants } from '../../utils/phone';
+import { requireAdmin } from '../middleware/sessionAuth';
 import { queueMessage } from '../../services/QueueService';
 import { getAntiBanEngine } from '../../services/AntiBanEngine';
 
@@ -19,6 +20,44 @@ export function emitChatEvent(data: any) {
     } catch (err) {
       chatClients.delete(client);
     }
+  }
+}
+
+/**
+ * Store a message sent by this gateway in wa_chats and notify the Live Chat UI.
+ * Baileys also reports our own sent message via messages.upsert; whichever writer inserts the
+ * row first wins (unique message_id) and only that one emits the SSE event, so the UI never
+ * shows a message twice and the API never fails with a duplicate-key error after sending.
+ */
+export async function recordOutgoingChat(params: {
+  sessionId: string;
+  jid: string;
+  waMessageId: string | null;
+  text: string;
+  chatId?: string;
+}): Promise<void> {
+  const db = getDb();
+  const chatId = params.chatId || uuidv4();
+  const jid = normalizeChatJid(params.jid);
+  const [result]: any = await db.query(
+    `INSERT INTO wa_chats (id, session_id, phone_number, message_id, message_text, is_from_me, status)
+     VALUES (?, ?, ?, ?, ?, 1, 'sent')
+     ON DUPLICATE KEY UPDATE is_from_me = 1, session_id = VALUES(session_id), phone_number = VALUES(phone_number)`,
+    [chatId, params.sessionId, jid, params.waMessageId, params.text]
+  );
+
+  // affectedRows: 1 = inserted, 2 = updated an existing row (already announced), 0 = unchanged
+  if (result?.affectedRows === 1) {
+    emitChatEvent({
+      type: 'message',
+      id: chatId,
+      session_id: params.sessionId,
+      phone_number: jid,
+      message_text: params.text,
+      is_from_me: true,
+      status: 'sent',
+      created_at: new Date(),
+    });
   }
 }
 
@@ -132,12 +171,12 @@ router.get('/', async (_req: Request, res: Response) => {
       WITH RankedChats AS (
         SELECT 
           c.phone_number as raw_jid,
-          REPLACE(REPLACE(c.phone_number, '@c.us', ''), '@lid', '') as clean_phone,
+          REPLACE(REPLACE(REPLACE(c.phone_number, '@s.whatsapp.net', ''), '@c.us', ''), '@lid', '') as clean_phone,
           c.message_text, 
           c.created_at, 
           c.is_from_me, 
           c.status,
-          ROW_NUMBER() OVER (PARTITION BY REPLACE(REPLACE(c.phone_number, '@c.us', ''), '@lid', '') ORDER BY c.created_at DESC) as rn
+          ROW_NUMBER() OVER (PARTITION BY REPLACE(REPLACE(REPLACE(c.phone_number, '@s.whatsapp.net', ''), '@c.us', ''), '@lid', '') ORDER BY c.created_at DESC) as rn
         FROM wa_chats c
       )
       SELECT 
@@ -147,10 +186,12 @@ router.get('/', async (_req: Request, res: Response) => {
         r.created_at, 
         r.is_from_me, 
         r.status, 
-        wc.name as contact_name
+        (SELECT wc.name FROM wa_contacts wc
+          WHERE wc.phone_number IN (r.raw_jid, r.clean_phone, CONCAT(r.clean_phone, '@c.us'))
+            AND wc.name IS NOT NULL AND wc.name != ''
+          LIMIT 1) as contact_name
       FROM RankedChats r
-      LEFT JOIN wa_contacts wc ON wc.phone_number = r.raw_jid OR wc.phone_number = r.clean_phone OR wc.phone_number = CONCAT(r.clean_phone, '@c.us')
-      LEFT JOIN wa_jid_mappings wjm ON wjm.jid = r.raw_jid OR wjm.jid = r.clean_phone OR wjm.jid = CONCAT(r.clean_phone, '@lid') OR wjm.jid = CONCAT(r.clean_phone, '@c.us')
+      LEFT JOIN wa_jid_mappings wjm ON wjm.jid = r.raw_jid
       WHERE r.rn = 1
       ORDER BY r.created_at DESC
       LIMIT 100
@@ -268,33 +309,16 @@ router.get('/send-message', async (req: Request, res: Response) => {
     const result = await sm.sendMessage(finalSessionId, targetJid, message as string, { checkExists: true });
     const waMessageId = result?.id?._serialized || result?.id?.id || null;
 
-    // Log to Database
-    const chatId = uuidv4();
-    await db.query(`
-      INSERT INTO wa_chats (id, session_id, phone_number, message_id, message_text, is_from_me, status)
-      VALUES (?, ?, ?, ?, ?, true, 'sent')
-    `, [chatId, finalSessionId, phone, waMessageId, message]);
-
+    // The message is already delivered: bookkeeping errors must not turn this into a failure
     try {
+      await recordOutgoingChat({ sessionId: finalSessionId, jid: targetJid, waMessageId, text: message as string });
       await db.query(`
         INSERT INTO wa_message_logs (id, session_id, target_phone, message_content, direction, status, metadata)
         VALUES (?, ?, ?, ?, 'outgoing', 'sent', ?)
-      `, [uuidv4(), finalSessionId, phone, message, JSON.stringify({ waMessageId })]);
+      `, [uuidv4(), finalSessionId, targetJid, message, JSON.stringify({ waMessageId })]);
     } catch (logErr: any) {
       logger.error(`[GET_SEND_ERROR] Database log error: ${logErr.message}`);
     }
-
-    // Emit to Live Chat UI (SSE)
-    emitChatEvent({
-      type: 'message',
-      id: chatId,
-      session_id: finalSessionId,
-      phone_number: phone,
-      message_text: message,
-      is_from_me: true,
-      status: 'sent',
-      created_at: new Date()
-    });
 
     res.json({
       success: true,
@@ -423,29 +447,16 @@ router.post('/send-message', async (req: Request, res: Response) => {
         });
         const waMessageId = result?.id?._serialized || result?.id?.id || null;
 
-        const chatId = uuidv4();
-        await db.query(`
-          INSERT INTO wa_chats (id, session_id, phone_number, message_id, message_text, is_from_me, status)
-          VALUES (?, ?, ?, ?, ?, true, 'sent')
-        `, [chatId, finalSessionId, p, waMessageId, message]);
-
+        // Already sent: a DB problem must not be reported as a failed delivery
         try {
+          await recordOutgoingChat({ sessionId: finalSessionId, jid: p, waMessageId, text: message });
           await db.query(`
             INSERT INTO wa_message_logs (id, session_id, target_phone, message_content, direction, status, metadata)
             VALUES (?, ?, ?, ?, 'outgoing', 'sent', ?)
           `, [uuidv4(), finalSessionId, p, message, JSON.stringify({ waMessageId, mode })]);
-        } catch (logErr: any) {}
-
-        emitChatEvent({
-          type: 'message',
-          id: chatId,
-          session_id: finalSessionId,
-          phone_number: p,
-          message_text: message,
-          is_from_me: true,
-          status: 'sent',
-          created_at: new Date()
-        });
+        } catch (logErr: any) {
+          logger.error(`[SEND_MESSAGE] Database log error: ${logErr.message}`);
+        }
 
         results.push({ phone: p, success: true, messageId: waMessageId });
 
@@ -518,17 +529,21 @@ router.get('/:phone', async (req: Request, res: Response) => {
     const phone = req.params.phone as string;
     const db = getDb();
     
-    // We must match any form of the phone (raw, @s.whatsapp.net, @c.us, @lid)
-    const cleanParam = phone.replace('@c.us', '').replace('@lid', '').replace('@s.whatsapp.net', '');
-    
+    // Match every stored spelling of this chat (raw, @s.whatsapp.net, @c.us), exactly.
+    // (A prefix LIKE would also return other numbers that merely start with the same digits.)
+    const variants = jidVariants(phone);
+
+    // Latest 200 messages, returned oldest-first
     const [rows] = await db.query(`
-      SELECT c.*, COALESCE(wjm.phone_number, REPLACE(REPLACE(c.phone_number, '@c.us', ''), '@lid', '')) as display_phone 
-      FROM wa_chats c
-      LEFT JOIN wa_jid_mappings wjm ON wjm.jid = c.phone_number
-      WHERE c.phone_number LIKE ? 
-      ORDER BY c.created_at ASC 
-      LIMIT 200
-    `, [`${cleanParam}%`]);
+      SELECT * FROM (
+        SELECT c.*, COALESCE(wjm.phone_number, REPLACE(REPLACE(REPLACE(c.phone_number, '@s.whatsapp.net', ''), '@c.us', ''), '@lid', '')) as display_phone
+        FROM wa_chats c
+        LEFT JOIN wa_jid_mappings wjm ON wjm.jid = c.phone_number
+        WHERE c.phone_number IN (?)
+        ORDER BY c.created_at DESC
+        LIMIT 200
+      ) t ORDER BY t.created_at ASC
+    `, [variants]);
     res.json({ success: true, data: rows });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
@@ -571,7 +586,11 @@ router.get('/:phone', async (req: Request, res: Response) => {
 router.post('/:phone', async (req: Request, res: Response) => {
   const phone = req.params.phone as string;
   const { message, sessionId } = req.body;
-  
+
+  if (!message || typeof message !== 'string' || !message.trim()) {
+    return res.status(400).json({ success: false, message: 'Pesan tidak boleh kosong' });
+  }
+
   try {
     const sm = getSessionManager();
     const finalSessionId = (sessionId && sessionId !== 'auto' && sessionId !== 'string') ? sessionId : sm.getBestSession()?.id;
@@ -597,36 +616,20 @@ router.post('/:phone', async (req: Request, res: Response) => {
     
     if (result) {
       const db = getDb();
-      const chatId = uuidv4();
-      
-      // 1. Simpan ke wa_chats (Live Chat)
-      await db.query(`
-        INSERT INTO wa_chats (id, session_id, phone_number, message_id, message_text, is_from_me, status)
-        VALUES (?, ?, ?, ?, ?, true, 'sent')
-      `, [chatId, finalSessionId, phone, waMessageId, message]);
 
-      // 2. Simpan ke wa_message_logs (Riwayat)
+      // Already sent: bookkeeping errors are logged, never reported as a failed send
       try {
+        // 1. Simpan ke wa_chats (Live Chat) + emit SSE
+        await recordOutgoingChat({ sessionId: finalSessionId, jid: targetJid, waMessageId, text: message });
+        // 2. Simpan ke wa_message_logs (Riwayat)
         await db.query(`
           INSERT INTO wa_message_logs (id, session_id, target_phone, message_content, direction, status, metadata)
           VALUES (?, ?, ?, ?, 'outgoing', 'sent', ?)
-        `, [uuidv4(), finalSessionId, phone, message, JSON.stringify({ waMessageId })]);
+        `, [uuidv4(), finalSessionId, targetJid, message, JSON.stringify({ waMessageId })]);
       } catch (logErr: any) {
-        logger.error(`[LOG_ERROR] Gagal simpan ke wa_message_logs: ${logErr.message}`);
+        logger.error(`[LOG_ERROR] Gagal simpan riwayat pesan: ${logErr.message}`);
       }
-      
-      // 3. Emit to Live Chat UI (SSE)
-      const chatData = {
-        type: 'message',
-        id: chatId,
-        session_id: finalSessionId,
-        phone_number: phone,
-        message_text: message,
-        is_from_me: true,
-        status: 'sent',
-        created_at: new Date()
-      };
-      emitChatEvent(chatData);
+
       res.json({ success: true, message: 'Message sent', messageId: waMessageId });
     } else {
       res.status(500).json({ success: false, message: 'Failed to send' });
@@ -650,19 +653,27 @@ router.post('/:phone/read', async (req: Request, res: Response) => {
   try {
     const phone = req.params.phone as string;
     const db = getDb();
+    const variants = jidVariants(phone);
     const [rows]: any = await db.query(`
-      SELECT message_id FROM wa_chats 
-      WHERE phone_number = ? AND is_from_me = false AND status = 'received' AND message_id IS NOT NULL
+      SELECT message_id, session_id, phone_number FROM wa_chats
+      WHERE phone_number IN (?) AND is_from_me = false AND status = 'received' AND message_id IS NOT NULL
       ORDER BY created_at DESC LIMIT 50
-    `, [phone]);
+    `, [variants]);
 
     if (rows && rows.length > 0) {
-      const messageIds = rows.map((r: any) => r.message_id);
       const sm = getSessionManager();
-      const activeSession = sm.getAllSessions().find(s => s.status === 'active');
-      if (activeSession) {
-        await sm.markAsRead(activeSession.id, phone, messageIds);
-        await db.query(`UPDATE wa_chats SET status = 'read' WHERE phone_number = ? AND message_id IN (?)`, [phone, messageIds]);
+      // Read receipts must be sent by the device that received the messages
+      const bySession = new Map<string, string[]>();
+      for (const r of rows) {
+        const key = r.session_id || '';
+        if (!bySession.has(key)) bySession.set(key, []);
+        bySession.get(key)!.push(r.message_id);
+      }
+      for (const [sessionId, messageIds] of bySession) {
+        const live = sessionId ? sm.getSession(sessionId) : undefined;
+        if (!live || live.info.status !== 'active') continue;
+        await sm.markAsRead(sessionId, normalizeChatJid(phone), messageIds);
+        await db.query(`UPDATE wa_chats SET status = 'read' WHERE message_id IN (?)`, [messageIds]);
       }
     }
     res.json({ success: true });
@@ -700,7 +711,7 @@ router.post('/logs/bulk-delete', async (req: Request, res: Response) => {
 });
 
 // DELETE /api/chats/logs/all — Delete all message logs
-router.delete('/logs/all', async (req: Request, res: Response) => {
+router.delete('/logs/all', requireAdmin, async(req: Request, res: Response) => {
   try {
     const db = getDb();
     await db.query('DELETE FROM wa_message_logs');
@@ -725,9 +736,9 @@ router.delete('/log/:id', async (req: Request, res: Response) => {
 // DELETE /api/chats/history/:phone — Clear entire history for a contact
 router.delete('/history/:phone', async (req: Request, res: Response) => {
   try {
-    const phone = req.params.phone;
+    const phone = req.params.phone as string;
     const db = getDb();
-    await db.query('DELETE FROM wa_chats WHERE phone_number = ?', [phone]);
+    await db.query('DELETE FROM wa_chats WHERE phone_number IN (?)', [jidVariants(phone)]);
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
@@ -752,6 +763,7 @@ router.get('/stream/events', (req: Request, res: Response) => {
     'Connection': 'keep-alive'
   });
 
+  // Messages, QR codes and session status reach the client via emitChatEvent() (one copy each).
   const onSync = (data: any) => {
     res.write(`data: ${JSON.stringify({ type: 'sync_progress', ...data })}\n\n`);
   };
@@ -760,32 +772,17 @@ router.get('/stream/events', (req: Request, res: Response) => {
     res.write(`data: ${JSON.stringify({ type: 'message_ack', ...data })}\n\n`);
   };
 
-  const onQr = (data: any) => {
-    res.write(`data: ${JSON.stringify({ type: 'qr', ...data })}\n\n`);
-  };
-
-  const onStatus = (data: any) => {
-    res.write(`data: ${JSON.stringify({ type: 'status', ...data })}\n\n`);
-  };
-
-  const onMessage = (data: any) => {
-    res.write(`data: ${JSON.stringify({ type: 'message', ...data })}\n\n`);
-  };
-
   const sm = getSessionManager();
   sm.on('sync.progress', onSync);
   sm.on('message.ack', onAck);
-  sm.on('qr.updated', onQr);
-  sm.on('connected', onStatus);
-  sm.on('message', onMessage);
   chatClients.add(res);
 
+  const heartbeat = setInterval(() => res.write(': ping\n\n'), 25000);
+
   req.on('close', () => {
+    clearInterval(heartbeat);
     sm.removeListener('sync.progress', onSync);
     sm.removeListener('message.ack', onAck);
-    sm.removeListener('qr.updated', onQr);
-    sm.removeListener('connected', onStatus);
-    sm.removeListener('message', onMessage);
     chatClients.delete(res);
   });
 });

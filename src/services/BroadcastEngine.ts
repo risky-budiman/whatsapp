@@ -65,11 +65,12 @@ export class BroadcastEngine {
       
       const finalContent = processMessage(campaign.template_message, variables, variationPool);
 
-      // Update message status to queued
-      await db.query(
-        "UPDATE wa_campaign_messages SET status = 'queued', message_content = ? WHERE id = ?",
+      // Claim the message atomically: a double "Start"/"Resume" click must not queue it twice
+      const [claim]: any = await db.query(
+        "UPDATE wa_campaign_messages SET status = 'queued', message_content = ?, error_message = NULL WHERE id = ? AND status IN ('pending', 'failed')",
         [finalContent, msg.id]
       );
+      if (!claim.affectedRows) continue;
 
       // Push to BullMQ
       await queueMessage({
@@ -91,17 +92,14 @@ export class BroadcastEngine {
   async pauseCampaign(campaignId: string): Promise<void> {
     const db = getDb();
     
-    // We only update status to paused. 
-    // Messages already in BullMQ queue might still process, but we can't easily recall them safely without complex queue management.
-    // For now, updating status to paused prevents further batches if we implement chunking later.
+    // The worker checks the campaign status before every message: jobs of a paused campaign
+    // are skipped and their messages return to 'pending', so "Resume" queues them again.
     await db.query(
       "UPDATE wa_campaigns SET status = 'paused' WHERE id = ? AND status = 'running'",
       [campaignId]
     );
     
-    // Note: To fully pause, we would ideally pause the BullMQ queue globally or filter at the worker level.
-    // To keep anti-ban linear, we let currently queued jobs finish.
-    logger.info(`⏸️ Campaign ${campaignId} paused (currently queued messages will still send)`);
+    logger.info(`⏸️ Campaign ${campaignId} paused (remaining queued messages will be held)`);
   }
 
   /**

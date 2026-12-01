@@ -71,8 +71,11 @@ export async function queueMessage(data: {
   mode?: 'safe' | 'fast';
 }): Promise<void> {
   const queue = getMessageQueue();
+  // A fresh job id per enqueue: BullMQ silently ignores add() when a job with the same id still
+  // exists (failed jobs are kept 7 days), which made "resend failed" / "resume" do nothing.
+  // Double-sending is prevented by the DB status checks in BroadcastEngine and the worker.
   await queue.add('send-message', data, {
-    jobId: data.messageId, // Ensures idempotency (no duplicate jobs with same ID)
+    jobId: `${data.messageId}_${Date.now().toString(36)}`,
   });
 }
 
