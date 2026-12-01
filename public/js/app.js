@@ -1025,6 +1025,10 @@ async function checkQrFallback(id, container, msg) {
         `;
         if (msg) msg.innerText = 'Silakan scan QR Code dengan WhatsApp Anda';
       }
+    } else if (res && res.status !== 'active' && !res.qr && res.lastError) {
+      const e = res.lastError;
+      const at = new Date(e.at).toLocaleTimeString();
+      if (msg) msg.innerHTML = `<span style="color:var(--danger-color)"><i class="fa-solid fa-triangle-exclamation"></i> Gagal terhubung (kode ${e.code ?? '-'}, ${at})</span><br><small>${e.hint}</small><br><small class="text-muted">WA Web v${e.waVersion} · ${e.message}</small>`;
     } else if (res && res.status === 'active') {
       if (container) container.innerHTML = `<div class="qr-placeholder" style="color:var(--primary-color); flex-direction:column;">
         <i class="fa-solid fa-circle-check fa-3x" style="margin-bottom:15px"></i>

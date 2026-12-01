@@ -94,11 +94,41 @@ interface ActiveSession {
   info: SessionInfo;
   contacts: Map<string, { id: string; name: string; notify?: string }>;
   chats: Map<string, any>;
+  startedAt: number;
 }
+
+export interface ConnectionError {
+  code: number | null;
+  message: string;
+  hint: string;
+  at: string;
+  waVersion: string;
+}
+
+const DISCONNECT_HINTS: Record<number, string> = {
+  401: 'Perangkat di-logout dari HP. Klik Hubungkan lagi untuk QR baru.',
+  403: 'Akses ditolak WhatsApp (nomor/IP server kemungkinan diblokir).',
+  405: 'WhatsApp menolak koneksi (versi WA Web usang atau IP server ditolak).',
+  408: 'Koneksi timeout. Periksa internet server ke web.whatsapp.com.',
+  428: 'Koneksi ditutup oleh WhatsApp. Mencoba ulang...',
+  440: 'Sesi dipakai di tempat lain (conflict).',
+  500: 'Data sesi rusak. Hapus & buat ulang sesi.',
+  503: 'Layanan WhatsApp sedang tidak tersedia.',
+  515: 'WhatsApp meminta restart koneksi. Mencoba ulang...',
+};
 
 export class SessionManager extends EventEmitter {
   private static instance: SessionManager;
   private sessions: Map<string, ActiveSession> = new Map();
+  private lastErrors: Map<string, ConnectionError> = new Map();
+
+  getLastError(sessionId: string): ConnectionError | undefined {
+    return this.lastErrors.get(sessionId);
+  }
+
+  getWaVersion(): string {
+    return cachedWaVersion.join('.');
+  }
 
   private constructor() {
     super();
@@ -149,7 +179,9 @@ export class SessionManager extends EventEmitter {
       // If already in 'qr' or 'connecting' state with active QR, do NOT destroy the socket!
       // Destroying the socket or wiping keys while the user is scanning causes:
       // "Tidak bisa login. Periksa kembali internet telepon lalu pindai kode qr lagi"
-      if (existing.info.qr || existing.info.status === 'qr' || existing.info.status === 'connecting') {
+      // A socket stuck in 'connecting' for > 45s without QR is considered dead and recreated.
+      const stuck = existing.info.status === 'connecting' && !existing.info.qr && Date.now() - existing.startedAt > 45000;
+      if (!stuck && (existing.info.qr || existing.info.status === 'qr' || existing.info.status === 'connecting')) {
         logger.info(`[${name}] Sesi sudah dalam proses pairing / QR sudah siap. Mempertahankan koneksi socket aktif.`);
         return existing.info;
       }
@@ -237,6 +269,7 @@ export class SessionManager extends EventEmitter {
         info,
         contacts: new Map(),
         chats: new Map(),
+        startedAt: Date.now(),
       };
 
       this.sessions.set(sessionId, activeSession);
@@ -252,6 +285,7 @@ export class SessionManager extends EventEmitter {
           logger.info(`⚡ [DEBUG] Baileys QR Received for ${name}. Instant QR Code ready.`);
           info.status = 'qr';
           info.qr = qr;
+          this.lastErrors.delete(sessionId);
           try {
             const qrDataUrl = await QRCode.toDataURL(qr, {
               margin: 2,
@@ -268,6 +302,16 @@ export class SessionManager extends EventEmitter {
           const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
           const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
           logger.warn(`❌ [${name}] Baileys connection closed. Reason: ${statusCode}, Reconnect: ${shouldReconnect}`);
+          this.lastErrors.set(sessionId, {
+            code: statusCode ?? null,
+            message: (lastDisconnect?.error as any)?.message || 'Connection closed',
+            hint: DISCONNECT_HINTS[statusCode] || 'Koneksi ke WhatsApp terputus. Mencoba ulang...',
+            at: new Date().toISOString(),
+            waVersion: version.join('.'),
+          });
+
+          // Ignore close events from a socket that has already been replaced
+          if (this.sessions.get(sessionId) && this.sessions.get(sessionId) !== activeSession) return;
 
           info.status = 'disconnected';
           this.sessions.delete(sessionId);
@@ -302,6 +346,7 @@ export class SessionManager extends EventEmitter {
           info.status = 'active';
           info.phoneNumber = userJid;
           info.qr = undefined;
+          this.lastErrors.delete(sessionId);
 
           logger.info(`✅ [${name}] WhatsApp is READY! Connected as: ${userJid}`);
 

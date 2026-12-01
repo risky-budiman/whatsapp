@@ -256,7 +256,15 @@ router.get('/:id/qr-image', async (req: Request, res: Response) => {
     }
 
     if (!session || !session.info.qr) {
-      res.status(404).json({ success: false, message: 'No QR available', status: session ? session.info.status : 'disconnected' });
+      // Not an error: QR is still being generated. Include the last connection failure (if any)
+      // so the dashboard can show WHY no QR has appeared yet.
+      res.json({
+        success: true,
+        qr: null,
+        status: session ? session.info.status : 'disconnected',
+        lastError: sm.getLastError(id) || null,
+        waVersion: sm.getWaVersion(),
+      });
       return;
     }
 
