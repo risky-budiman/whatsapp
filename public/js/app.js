@@ -1941,7 +1941,8 @@ let activeChatPhone = null;
 let chatEventSource = null;
 
 function renderLiveChat() {
-  document.getElementById('chat-badge').style.display = 'none';
+  const chatBadge = document.getElementById('chat-badge');
+  if (chatBadge) chatBadge.style.display = 'none';
 
   wa_api.chats.list().then(res => {
     const list = document.getElementById('chat-sidebar-list');

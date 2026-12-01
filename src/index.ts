@@ -48,7 +48,9 @@ const PORT = env.APP_PORT || 3100;
 app.use(express.json());
 app.use(cookieParser());
 app.use((req, res, next) => {
-  logger.info(`🔍 [${req.method}] ${req.url}`);
+  // Never write credentials passed in the query string (?token=, ?api_key=) to the logs
+  const safeUrl = req.url.replace(/([?&](?:token|api_key)=)[^&]*/gi, '$1***');
+  logger.info(`🔍 [${req.method}] ${safeUrl}`);
   next();
 });
 
