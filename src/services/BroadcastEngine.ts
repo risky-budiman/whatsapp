@@ -1,5 +1,5 @@
 import { getDb } from '../config/database';
-import { queueMessage } from './QueueService';
+import { queueMessage, getMessageQueue } from './QueueService';
 import { processMessage } from '../utils/contentVariation';
 import { logger } from '../utils/logger';
 import { v4 as uuidv4 } from 'uuid';
@@ -25,6 +25,14 @@ export class BroadcastEngine {
 
     if (campaign.status === 'completed') {
       throw new Error(`Campaign ${campaignId} is already completed`);
+    }
+
+    // The queue (Redis) must be available BEFORE anything is marked running/queued,
+    // otherwise messages would be stuck in 'queued' with no job behind them.
+    try {
+      getMessageQueue();
+    } catch (e) {
+      throw new Error('Antrean pesan (Redis) tidak aktif. Campaign tidak dapat dijalankan sampai Redis tersedia.');
     }
 
     // 2. Mark campaign as running
@@ -72,13 +80,19 @@ export class BroadcastEngine {
       );
       if (!claim.affectedRows) continue;
 
-      // Push to BullMQ
-      await queueMessage({
-        messageId: msg.id,
-        campaignId: campaignId,
-        targetPhone: msg.target_phone,
-        messageContent: finalContent,
-      });
+      // Push to BullMQ; if that fails, release the claim so a later Start/Resume picks it up again
+      try {
+        await queueMessage({
+          messageId: msg.id,
+          campaignId: campaignId,
+          targetPhone: msg.target_phone,
+          messageContent: finalContent,
+        });
+      } catch (err: any) {
+        await db.query("UPDATE wa_campaign_messages SET status = 'pending' WHERE id = ? AND status = 'queued'", [msg.id]);
+        logger.error(`❌ Campaign [${campaign.name}]: gagal memasukkan pesan ke antrean: ${err.message}`);
+        throw new Error(`Gagal memasukkan pesan ke antrean setelah ${queuedCount} pesan: ${err.message}`);
+      }
 
       queuedCount++;
     }
@@ -155,6 +169,12 @@ export class BroadcastEngine {
    */
   async resendFailed(campaignId: string): Promise<number> {
     const db = getDb();
+
+    try {
+      getMessageQueue();
+    } catch (e) {
+      throw new Error('Antrean pesan (Redis) tidak aktif. Kirim ulang tidak dapat dijalankan sampai Redis tersedia.');
+    }
     
     // 1. Reset failed messages back to pending
     const [result]: any = await db.query(

@@ -53,7 +53,12 @@ export function getRedisConfig() {
 export async function testRedisConnection(): Promise<boolean> {
   try {
     const redis = getRedis();
-    await redis.ping();
+    // Require a real PONG: on Windows a connection to an unused local port can "succeed"
+    // as a TCP self-connect, which would otherwise look like a working Redis.
+    const reply = await redis.ping();
+    if (reply !== 'PONG') {
+      throw new Error(`Unexpected PING reply: ${JSON.stringify(reply)}`);
+    }
     logger.info('✅ Redis connection test passed');
     return true;
   } catch (error: any) {

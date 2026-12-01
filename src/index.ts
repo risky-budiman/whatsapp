@@ -465,8 +465,6 @@ async function start() {
     try {
       initQueue();
       initWorker();
-      logger.info('📦 Message Queue [wa-messages] initialized');
-      logger.info('👷 Message Worker initialized');
     } catch (err: any) {
       logger.error(`Queue init failed: ${err.message}`);
     }
